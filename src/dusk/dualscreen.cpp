@@ -1,5 +1,6 @@
 #include "dusk/dualscreen.h"
 
+#include "dusk/bottom_bridge.h"
 #include "dusk/companion.h"
 #include "dusk/main.h"
 #include "dusk/settings.h"
@@ -119,9 +120,148 @@ void stampOpaqueAlpha() {
     dComIfGp_getCurrentGrafPort()->setup2D();
 }
 
+// ---- Linux handhelds: the bottom screen through dusklight-bottom -----------
+//
+// On ArmadaOS (AYN Thor) the bottom screen in Game Mode is a separate
+// Xwayland display that only a program started through armada-run-bottom can
+// reach, so a second SDL window of ours would never show up there. Instead
+// the dashboard renders into an OFFSCREEN aux target sized to the bottom
+// panel (no window, no swapchain), each frame is read back, and bottom_bridge
+// hands it to the helper through a shared file.
+// The helper sends the fingers back. See bottom_bridge.h for the switches.
+//
+// The capture slot (request_capture/take_capture) has room for one request,
+// so while the helper path is active the phone spike's frame/icon paths are
+// skipped in beginHudCapture rather than fight over it.
+bool s_bottomHelper = false;      // the helper path is in use this session
+bool s_bottomCaptureArmed = false;
+int s_bottomCaptureWaited = 0;
+u32 s_bottomTargetW = 0;          // size of the hidden aux target we made
+u32 s_bottomTargetH = 0;
+constexpr int kBottomCaptureTimeoutFrames = 120;
+// Before the helper reports its window: the AYN Thor's bottom panel.
+constexpr u32 kBottomDefaultW = 1240;
+constexpr u32 kBottomDefaultH = 1080;
+
+void bottomLog(int level, const char* message) {
+    if (level > 0) {
+        DuskLog.warn("{}", message);
+    } else {
+        DuskLog.info("{}", message);
+    }
+}
+
+void bottomDestroyTarget() {
+    if (aurora::auxwin::is_open()) {
+        aurora::auxwin::destroy();
+    }
+    // destroy() abandons an in-flight capture without telling us.
+    s_bottomCaptureArmed = false;
+    s_bottomCaptureWaited = 0;
+    s_bottomTargetW = 0;
+    s_bottomTargetH = 0;
+}
+
+void updateBottomHelper(bool enabled) {
+    if (!enabled) {
+        bottom::stop();
+        bottomDestroyTarget();
+        return;
+    }
+    bottom::Sinks sinks;
+    sinks.touch = &companion::touchEvent;
+    sinks.pinch = &companion::pinchZoom;
+    sinks.battery = &companion::setBatteryStatus;
+    sinks.log = &bottomLog;
+    bottom::start(sinks);
+
+    if (bottom::state() == bottom::State::NoScreen) {
+        // Same outcome as a single-screen Android device: the HUD comes back
+        // to the main screen and the setting goes inert.
+        bottomDestroyTarget();
+        setDisplayAvailable(false);
+        return;
+    }
+
+    u32 w = kBottomDefaultW;
+    u32 h = kBottomDefaultH;
+    uint32_t pw = 0;
+    uint32_t ph = 0;
+    if (bottom::panelSize(pw, ph)) {
+        w = pw;
+        h = ph;
+    }
+    if (aurora::auxwin::is_open() && (w != s_bottomTargetW || h != s_bottomTargetH)) {
+        bottomDestroyTarget();
+    }
+    if (!aurora::auxwin::is_open() && !s_auxWindowFailed) {
+        const aurora::auxwin::CreateInfo info{
+            .title = "Dusklight — Bottom Screen",
+            .width = w,
+            .height = h,
+            .exactPixelSize = true,
+            // No window or swapchain: presenting to a window that is never
+            // mapped can block on Wayland/Xwayland, and nothing here needs
+            // one — every frame is read back and shown by the helper.
+            .offscreen = true,
+        };
+        s_auxWindowFailed = !aurora::auxwin::create(info);
+        if (s_auxWindowFailed) {
+            DuskLog.warn("bottom screen: could not create the {}x{} companion target", w, h);
+        } else {
+            s_bottomTargetW = w;
+            s_bottomTargetH = h;
+        }
+    }
+}
+
+// Once per frame: hand the last captured frame to the helper and ask for the
+// next one. One capture in flight at a time; it lands a frame or two after it
+// is asked for, so the bottom screen runs a little behind the dashboard.
+void pumpBottomFrames() {
+    if (!s_bottomHelper || !aurora::auxwin::is_open()) {
+        return;
+    }
+    if (s_bottomCaptureArmed) {
+        std::vector<u8> pixels;
+        u32 width = 0;
+        u32 height = 0;
+        if (aurora::auxwin::take_capture(pixels, &width, &height) && width != 0 && height != 0) {
+            s_bottomCaptureArmed = false;
+            s_bottomCaptureWaited = 0;
+            bottom::pushFrame(pixels.data(), width, height);
+        } else if (++s_bottomCaptureWaited > kBottomCaptureTimeoutFrames) {
+            // Abandoned somewhere (surface rebuilt, a frame with no present):
+            // ask again rather than wait forever.
+            s_bottomCaptureArmed = false;
+            s_bottomCaptureWaited = 0;
+        }
+    }
+    if (!s_bottomCaptureArmed && bottom::state() == bottom::State::Showing) {
+        aurora::auxwin::request_capture();
+        s_bottomCaptureArmed = true;
+        s_bottomCaptureWaited = 0;
+    }
+}
+
+// Decided once per session: switching paths mid-session would leave the
+// other one's window or helper behind.
+bool bottomHelperChosen() {
+#if defined(TARGET_ANDROID) || defined(__ANDROID__) || defined(ANDROID)
+    return false;
+#else
+    static const bool s_chosen = bottom::wanted();
+    return s_chosen;
+#endif
+}
+
 // Open or close the second OS window to match the setting, and honor a
 // user-initiated close of that window.
 void updateAuxWindow(bool enabled) {
+    if (s_bottomHelper) {
+        updateBottomHelper(enabled);
+        return;
+    }
 #if defined(TARGET_ANDROID) || defined(__ANDROID__) || defined(ANDROID)
     // On Android the aux surface lifecycle is driven by DuskActivity's
     // Presentation on the secondary display; just blank it when disabled.
@@ -1489,13 +1629,18 @@ static void pollAndServeIconRequests() {
 #endif  // DUSK_PHONE_SPIKE_STATE
 
 void beginHudCapture() {
+    s_bottomHelper = bottomHelperChosen();
 #if DUSK_COMPANION_CAPTURE
     pollScreenshot();
 #endif
 #if DUSK_PHONE_SPIKE
-    pollAndPushSpikeFrame();
+    // The bottom-screen helper owns the single capture slot when it is in use.
+    if (!s_bottomHelper) {
+        pollAndPushSpikeFrame();
+    }
 #endif
 #if DUSK_PHONE_SPIKE_STATE
+    if (!s_bottomHelper) {
     // hud_state goes LAST of the three, and the order is load-bearing: it is
     // the message carrying the action ack, and an ack must never arrive ahead
     // of the state it acknowledges. A phone that optimistically highlighted
@@ -1523,10 +1668,12 @@ void beginHudCapture() {
     pollAndPushMapState();
     pollAndServeIconRequests();
     pollAndServeTextRequests();
+    }
 #endif
     const bool wanted = getSettings().game.dualScreen.getValue() && s_displayAvailable;
     const bool enabled = isEnabled();
     updateAuxWindow(wanted);
+    pumpBottomFrames();
     s_active = enabled;
     // Boot/loading: keep the second screen on the branded splash instead of
     // black until the dashboard has real content. Leaving gameplay (quit to

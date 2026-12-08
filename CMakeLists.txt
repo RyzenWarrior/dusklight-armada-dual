@@ -676,6 +676,17 @@ function(get_target_prefix target result_var)
 endfunction()
 list(APPEND BINARY_TARGETS dusklight)
 set(EXTRA_TARGETS "")
+# Linux handhelds: the companion's window on the second screen, started by the
+# game through armada-run-bottom (src/dusk/bottom_bridge.cpp). Installed next
+# to the game, which is where the game looks for it (and where
+# ci/build-appimage.sh picks every extension-less file up into the AppImage).
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    add_executable(dusklight-bottom tools/dusklight-bottom/dusklight_bottom.c)
+    target_include_directories(dusklight-bottom PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(dusklight-bottom PRIVATE ${AURORA_SDL3_TARGET} ${CMAKE_DL_LIBS})
+    add_dependencies(dusklight dusklight-bottom)
+    list(APPEND EXTRA_TARGETS dusklight-bottom)
+endif ()
 if (TARGET crashpad_handler)
     list(APPEND EXTRA_TARGETS crashpad_handler)
 endif ()

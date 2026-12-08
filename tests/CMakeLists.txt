@@ -33,3 +33,15 @@ if (DEFINED GUIDE_TEST_PAGE AND EXISTS "${GUIDE_TEST_PAGE}")
 endif ()
 
 gtest_discover_tests(dusk_guide_tests)
+
+# The Linux bottom-screen link (src/dusk/bottom_bridge.cpp): gestures and the
+# shared-file round trip, with a stand-in helper. Linux only, like the link.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+  add_executable(dusk_bottom_tests
+    bottom_bridge_test.cpp
+    ../src/dusk/bottom_bridge.cpp
+  )
+  target_include_directories(dusk_bottom_tests PRIVATE ../src ../include)
+  target_link_libraries(dusk_bottom_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(dusk_bottom_tests)
+endif ()

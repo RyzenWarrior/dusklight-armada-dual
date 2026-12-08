@@ -1445,6 +1445,9 @@ set(DUSK_FILES
         src/dusk/game_combos.cpp
         src/dusk/trigger_viewer.cpp
         src/dusk/android_aux_display.cpp
+        src/dusk/bottom_bridge.h
+        src/dusk/bottom_bridge.cpp
+        src/dusk/bottom_link.h
         src/dusk/companion.h
         src/dusk/companion.cpp
         src/dusk/companion_internal.h
