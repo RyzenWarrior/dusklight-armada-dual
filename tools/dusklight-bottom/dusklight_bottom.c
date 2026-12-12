@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* mapPath = argv[1];
+    LOG("starting (link version %u, pid %d)", DBL_VERSION, (int)getpid());
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGHUP, on_signal);
